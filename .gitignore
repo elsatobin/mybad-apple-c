@@ -1,0 +1,53 @@
+# compiled binaries
+ascii_player
+main
+mp4_to_avascii
+avascii_player
+
+# build artifacts
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+
+# zig build artifacts
+zig-cache/
+zig-out/
+*.wasm
+
+# output files
+*.avascii
+*.out
+
+# editor/ide files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# nix build result
+result
+result-*
+
+# direnv
+.direnv/
+
+# logs and debug files
+*.log
+core
+vgcore.*
+
+# temporary files
+*.tmp
+*.temp
+
+# os generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db 
