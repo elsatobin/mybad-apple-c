@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -20,6 +21,7 @@
 
 #include "avascii.h"
 #include "zig_rle.h"
+#include <zstd.h>
 
 static void print_usage(const char *p) {
     if (p == NULL) return;
@@ -37,6 +39,12 @@ static void print_usage(const char *p) {
     fprintf(stderr, "  -f, --fps <n>           output framerate (default: from video)\n");
     fprintf(stderr, "  -r, --ramp <str>        custom character ramp (darkest to brightest)\n");
     fprintf(stderr, "  -p, --preset <name>     use a built-in character ramp preset\n");
+    fprintf(stderr, "  -c, --color             enable true color mode (24-bit rgb foreground)\n");
+    fprintf(stderr, "  -d, --delta             enable delta compression (v3)\n");
+    fprintf(stderr, "      --v4                enable optimized compression (v4)\n");
+    fprintf(stderr, "      --v5                enable zstd compression (v5, best compression)\n");
+    fprintf(stderr, "      --zstd-level <n>    zstd compression level 1-22 (default: 3)\n");
+    fprintf(stderr, "      --keyframe <n>      keyframe interval for delta mode (default: 30)\n");
     fprintf(stderr, "      --no-audio          disable audio processing\n");
     fprintf(stderr, "      --help              show this help\n");
     fprintf(stderr, "\nramp presets:\n");
@@ -132,9 +140,7 @@ static int write_header_le(FILE *f, const struct AvasciiHeader *h) {
     if (!write_u64_le(f, h->video_offset)) return 0;
     if (!write_u64_le(f, h->audio_offset)) return 0;
 
-    uint8_t zeros[10];
-    memset(zeros, 0, sizeof(zeros));
-    if (fwrite(zeros, 1, sizeof(zeros), f) != sizeof(zeros)) return 0;
+    if (fwrite(h->flags, 1, sizeof(h->flags), f) != sizeof(h->flags)) return 0;
 
     return 1;
 }
@@ -239,6 +245,12 @@ int main(int argc, char **argv) {
         const char *ramp;
         const char *preset;
         int no_audio;
+        int color_mode;
+        int delta_mode;
+        int v4_mode;
+        int v5_mode;
+        int zstd_level;
+        int keyframe_interval;
     };
 
     struct Options opts = {
@@ -250,7 +262,13 @@ int main(int argc, char **argv) {
         .fps = 0,
         .ramp = NULL,
         .preset = NULL,
-        .no_audio = 0
+        .no_audio = 0,
+        .color_mode = 0,
+        .delta_mode = 0,
+        .v4_mode = 0,
+        .v5_mode = 0,
+        .zstd_level = 3,
+        .keyframe_interval = AVASCII_DEFAULT_KEYFRAME_INTERVAL
     };
 
     static struct option long_options[] = {
@@ -262,6 +280,12 @@ int main(int argc, char **argv) {
         {"fps",         required_argument, 0, 'f'},
         {"ramp",        required_argument, 0, 'r'},
         {"preset",      required_argument, 0, 'p'},
+        {"color",       no_argument,       0, 'c'},
+        {"delta",       no_argument,       0, 'd'},
+        {"v4",          no_argument,       0, 1004},
+        {"v5",          no_argument,       0, 1005},
+        {"zstd-level",  required_argument, 0, 1006},
+        {"keyframe",    required_argument, 0, 1003},
         {"no-audio",    no_argument,       0, 1001},
         {"help",        no_argument,       0, 1002},
         {0, 0, 0, 0}
@@ -269,7 +293,7 @@ int main(int argc, char **argv) {
 
     int opt_idx = 0;
     int c;
-    while ((c = getopt_long(argc, argv, "i:o:w:h:f:r:p:", long_options, &opt_idx)) != -1) {
+    while ((c = getopt_long(argc, argv, "i:o:w:h:f:r:p:cd", long_options, &opt_idx)) != -1) {
         switch (c) {
             case 'i': opts.in_path = optarg; break;
             case 'o': opts.out_path = optarg; break;
@@ -278,9 +302,15 @@ int main(int argc, char **argv) {
             case 'f': opts.fps = atoi(optarg); break;
             case 'r': opts.ramp = optarg; break;
             case 'p': opts.preset = optarg; break;
+            case 'c': opts.color_mode = 1; break;
+            case 'd': opts.delta_mode = 1; break;
             case 1000: opts.char_aspect = atof(optarg); break;
             case 1001: opts.no_audio = 1; break;
             case 1002: print_usage(argv[0]); return 0;
+            case 1003: opts.keyframe_interval = atoi(optarg); break;
+            case 1004: opts.v4_mode = 1; break;
+            case 1005: opts.v5_mode = 1; break;
+            case 1006: opts.zstd_level = atoi(optarg); break;
             default: return 1;
         }
     }
@@ -437,9 +467,28 @@ int main(int argc, char **argv) {
     }
 
     int fps_num = 0, fps_den = 0;
+    double frame_skip_ratio = 1.0;
+    
     if (opts.fps > 0) {
         fps_num = opts.fps;
         fps_den = 1;
+        
+        AVRational g = av_guess_frame_rate(fmt, fmt->streams[vindex], NULL);
+        if (g.num > 0 && g.den > 0) {
+            double source_fps_val = (double)g.num / g.den;
+            double target_fps_val = (double)fps_num / fps_den;
+            
+            if (fabs(source_fps_val - target_fps_val) > 0.1) {
+                frame_skip_ratio = source_fps_val / target_fps_val;
+                fprintf(stderr, "info: resampling from %.1f to %.1f fps (ratio: %.2f) - duration preserved\n",
+                        source_fps_val, target_fps_val, frame_skip_ratio);
+                if (frame_skip_ratio > 1.0) {
+                    fprintf(stderr, "info: skipping frames to reduce fps\n");
+                } else {
+                    fprintf(stderr, "info: duplicating frames to increase fps\n");
+                }
+            }
+        }
     } else {
         AVRational g = av_guess_frame_rate(fmt, fmt->streams[vindex], NULL);
         if (g.num > 0 && g.den > 0) {
@@ -449,9 +498,12 @@ int main(int argc, char **argv) {
     }
     if (fps_num <= 0 || fps_den <= 0) { fps_num = 30; fps_den = 1; }
 
+    // use rgb24 for color mode, gray8 for grayscale
+    enum AVPixelFormat out_pix_fmt = opts.color_mode != 0 ? AV_PIX_FMT_RGB24 : AV_PIX_FMT_GRAY8;
+    
     struct SwsContext *sws = sws_getContext(
         vctx->width, vctx->height, vctx->pix_fmt,
-        opts.out_w, final_out_h, AV_PIX_FMT_GRAY8,
+        opts.out_w, final_out_h, out_pix_fmt,
         SWS_BILINEAR, NULL, NULL, NULL
     );
     if (sws == NULL) {
@@ -464,10 +516,10 @@ int main(int argc, char **argv) {
     }
 
     AVFrame *vf = av_frame_alloc();
-    AVFrame *gray = av_frame_alloc();
-    if (vf == NULL || gray == NULL) {
+    AVFrame *scaled = av_frame_alloc();
+    if (vf == NULL || scaled == NULL) {
         fprintf(stderr, "error: oom frames\n");
-        if (gray != NULL) av_frame_free(&gray);
+        if (scaled != NULL) av_frame_free(&scaled);
         if (vf != NULL) av_frame_free(&vf);
         sws_freeContext(sws);
         if (swr != NULL) swr_free(&swr);
@@ -476,12 +528,12 @@ int main(int argc, char **argv) {
         avformat_close_input(&fmt);
         return 1;
     }
-    gray->format = AV_PIX_FMT_GRAY8;
-    gray->width = opts.out_w;
-    gray->height = final_out_h;
-    if (av_frame_get_buffer(gray, 32) < 0) {
-        fprintf(stderr, "error: gray buffer\n");
-        av_frame_free(&gray);
+    scaled->format = out_pix_fmt;
+    scaled->width = opts.out_w;
+    scaled->height = final_out_h;
+    if (av_frame_get_buffer(scaled, 32) < 0) {
+        fprintf(stderr, "error: scaled frame buffer\n");
+        av_frame_free(&scaled);
         av_frame_free(&vf);
         sws_freeContext(sws);
         if (swr != NULL) swr_free(&swr);
@@ -490,10 +542,15 @@ int main(int argc, char **argv) {
         avformat_close_input(&fmt);
         return 1;
     }
-    uint8_t *ascii_buf = (uint8_t*)malloc((size_t)opts.out_w * (size_t)final_out_h);
-    if (ascii_buf == NULL) {
-        fprintf(stderr, "error: oom ascii buffer\n");
-        av_frame_free(&gray);
+    
+    // output buffer: 1 byte per pixel for grayscale, 4 bytes per pixel for color
+    size_t pixel_count = (size_t)opts.out_w * (size_t)final_out_h;
+    int bytes_per_pixel = opts.color_mode != 0 ? 4 : 1;
+    size_t output_buf_size = pixel_count * (size_t)bytes_per_pixel;
+    uint8_t *output_buf = (uint8_t*)malloc(output_buf_size);
+    if (output_buf == NULL) {
+        fprintf(stderr, "error: oom output buffer\n");
+        av_frame_free(&scaled);
         av_frame_free(&vf);
         sws_freeContext(sws);
         if (swr != NULL) swr_free(&swr);
@@ -501,13 +558,62 @@ int main(int argc, char **argv) {
         avcodec_free_context(&vctx);
         avformat_close_input(&fmt);
         return 1;
+    }
+    
+    // previous frame buffer for delta encoding (v3/v4/v5)
+    uint8_t *prev_frame = NULL;
+    uint8_t *delta_buf = NULL;
+    if (opts.delta_mode != 0 || opts.v4_mode != 0 || opts.v5_mode != 0) {
+        prev_frame = (uint8_t*)calloc(1, output_buf_size);
+        delta_buf = (uint8_t*)malloc(output_buf_size * 4 + pixel_count * 4);
+        if (prev_frame == NULL || delta_buf == NULL) {
+            fprintf(stderr, "error: oom delta buffers\n");
+            if (prev_frame != NULL) free(prev_frame);
+            if (delta_buf != NULL) free(delta_buf);
+            free(output_buf);
+            av_frame_free(&scaled);
+            av_frame_free(&vf);
+            sws_freeContext(sws);
+            if (swr != NULL) swr_free(&swr);
+            if (actx != NULL) avcodec_free_context(&actx);
+            avcodec_free_context(&vctx);
+            avformat_close_input(&fmt);
+            return 1;
+        }
+    }
+    
+    // zstd compression context and buffer (v5)
+    ZSTD_CCtx *zstd_ctx = NULL;
+    uint8_t *zstd_buf = NULL;
+    size_t zstd_buf_size = 0;
+    if (opts.v5_mode != 0) {
+        zstd_ctx = ZSTD_createCCtx();
+        zstd_buf_size = ZSTD_compressBound(output_buf_size * 4);
+        zstd_buf = (uint8_t*)malloc(zstd_buf_size);
+        if (zstd_ctx == NULL || zstd_buf == NULL) {
+            fprintf(stderr, "error: oom zstd buffers\n");
+            if (zstd_ctx != NULL) ZSTD_freeCCtx(zstd_ctx);
+            if (zstd_buf != NULL) free(zstd_buf);
+            if (prev_frame != NULL) free(prev_frame);
+            if (delta_buf != NULL) free(delta_buf);
+            free(output_buf);
+            av_frame_free(&scaled);
+            av_frame_free(&vf);
+            sws_freeContext(sws);
+            if (swr != NULL) swr_free(&swr);
+            if (actx != NULL) avcodec_free_context(&actx);
+            avcodec_free_context(&vctx);
+            avformat_close_input(&fmt);
+            return 1;
+        }
+        ZSTD_CCtx_setParameter(zstd_ctx, ZSTD_c_compressionLevel, opts.zstd_level);
     }
 
     FILE *out = fopen(opts.out_path, "wb");
     if (out == NULL) {
         fprintf(stderr, "error: cannot open output\n");
-        free(ascii_buf);
-        av_frame_free(&gray);
+        free(output_buf);
+        av_frame_free(&scaled);
         av_frame_free(&vf);
         sws_freeContext(sws);
         if (swr != NULL) swr_free(&swr);
@@ -523,8 +629,8 @@ int main(int argc, char **argv) {
         if (zero_header == NULL) {
             fprintf(stderr, "error: oom header buffer\n");
             fclose(out);
-            free(ascii_buf);
-            av_frame_free(&gray);
+            free(output_buf);
+            av_frame_free(&scaled);
             av_frame_free(&vf);
             sws_freeContext(sws);
             if (swr != NULL) swr_free(&swr);
@@ -537,8 +643,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "error: prewrite header\n");
             free(zero_header);
             fclose(out);
-            free(ascii_buf);
-            av_frame_free(&gray);
+            free(output_buf);
+            av_frame_free(&scaled);
             av_frame_free(&vf);
             sws_freeContext(sws);
             if (swr != NULL) swr_free(&swr);
@@ -554,8 +660,8 @@ int main(int argc, char **argv) {
     if (fseeko(out, (off_t)video_offset, SEEK_SET) != 0) {
         fprintf(stderr, "error: seek to video_offset\n");
         fclose(out);
-        free(ascii_buf);
-        av_frame_free(&gray);
+        free(output_buf);
+        av_frame_free(&scaled);
         av_frame_free(&vf);
         sws_freeContext(sws);
         if (swr != NULL) swr_free(&swr);
@@ -566,14 +672,15 @@ int main(int argc, char **argv) {
     }
 
     uint64_t frame_count = 0;
+    double frame_accumulator = 0.0;
     struct AudioBuf audio = {0};
 
     AVPacket *pkt = av_packet_alloc();
     if (pkt == NULL) {
         fprintf(stderr, "error: oom packet\n");
         fclose(out);
-        free(ascii_buf);
-        av_frame_free(&gray);
+        free(output_buf);
+        av_frame_free(&scaled);
         av_frame_free(&vf);
         sws_freeContext(sws);
         if (swr != NULL) swr_free(&swr);
@@ -603,28 +710,239 @@ int main(int argc, char **argv) {
                     int ret = avcodec_receive_frame(vctx, vf);
                     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
                     if (ret < 0) { fprintf(stderr, "warning: recv video frame\n"); break; }
+                    
+                    // frame rate resampling: decide whether to include this frame
+                    frame_accumulator += 1.0;
+                    if (frame_accumulator < frame_skip_ratio) {
+                        continue; // skip this frame
+                    }
+                    frame_accumulator -= frame_skip_ratio;
+                    
                     uint8_t *src_slices[4] = { vf->data[0], vf->data[1], vf->data[2], vf->data[3] };
                     int src_strides[4]     = { vf->linesize[0], vf->linesize[1], vf->linesize[2], vf->linesize[3] };
                     int sh = sws_scale(sws, (const uint8_t* const*)src_slices, src_strides,
-                                       0, vctx->height, gray->data, gray->linesize);
+                                       0, vctx->height, scaled->data, scaled->linesize);
                     if (sh <= 0) { fprintf(stderr, "warning: sws_scale\n"); continue; }
 
-                    gray_to_ascii(gray->data[0], opts.out_w, final_out_h, gray->linesize[0], final_ramp, ramp_len, ascii_buf);
-
-                    struct RLEFrame rle_frame;
-                    size_t frame_bytes = (size_t)opts.out_w * (size_t)final_out_h;
-                    if (rle_encode_frame(ascii_buf, frame_bytes, &rle_frame) == 0) {
-                        fprintf(stderr, "error: compress frame %llu\n", (unsigned long long)frame_count);
-                        eof = 1;
-                        break;
+                    // convert frame to output format
+                    if (opts.color_mode != 0) {
+                        zig_rgb_to_ascii_color(scaled->data[0], opts.out_w, final_out_h, 
+                                               scaled->linesize[0], (const uint8_t*)final_ramp, 
+                                               ramp_len, output_buf);
+                    } else {
+                        gray_to_ascii(scaled->data[0], opts.out_w, final_out_h, 
+                                     scaled->linesize[0], final_ramp, ramp_len, output_buf);
                     }
                     
-                    if (write_u32_le(out, rle_frame.size) == 0 ||
-                        fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
-                        fprintf(stderr, "error: write compressed frame %llu\n", (unsigned long long)frame_count);
-                        rle_free_frame(&rle_frame);
-                        eof = 1;
-                        break;
+                    struct RLEFrame rle_frame;
+                    rle_frame.data = NULL;
+                    rle_frame.size = 0;
+                    
+                    if (opts.v5_mode != 0) {
+                        // v5: v4 encoding + zstd compression
+                        int is_keyframe = (frame_count == 0) || 
+                                          ((frame_count % (uint64_t)opts.keyframe_interval) == 0);
+                        
+                        uint8_t frame_type = is_keyframe ? AVASCII_FRAME_TYPE_I : AVASCII_FRAME_TYPE_P;
+                        
+                        uint8_t *v4_data = (uint8_t*)malloc(output_buf_size * 4);
+                        if (v4_data == NULL) {
+                            fprintf(stderr, "error: oom v5 compress buffer\n");
+                            eof = 1;
+                            break;
+                        }
+                        
+                        uint32_t v4_size = 0;
+                        int enc_ok;
+                        
+                        if (is_keyframe) {
+                            enc_ok = zig_encode_iframe_v4(output_buf, pixel_count, opts.color_mode, 
+                                                          v4_data, &v4_size);
+                        } else {
+                            enc_ok = zig_encode_pframe_v4(prev_frame, output_buf, pixel_count, 
+                                                          opts.color_mode, v4_data, &v4_size);
+                        }
+                        
+                        if (enc_ok == 0 || v4_size == 0) {
+                            fprintf(stderr, "error: v5 encode frame %llu\n", (unsigned long long)frame_count);
+                            free(v4_data);
+                            eof = 1;
+                            break;
+                        }
+                        
+                        // compress with zstd
+                        size_t zstd_size = ZSTD_compressCCtx(zstd_ctx, zstd_buf, zstd_buf_size,
+                                                             v4_data, v4_size, opts.zstd_level);
+                        free(v4_data);
+                        
+                        if (ZSTD_isError(zstd_size)) {
+                            fprintf(stderr, "error: zstd compress frame %llu: %s\n", 
+                                    (unsigned long long)frame_count, ZSTD_getErrorName(zstd_size));
+                            eof = 1;
+                            break;
+                        }
+                        
+                        // write frame: [type(1)][compressed_size(4)][zstd_data...]
+                        uint32_t out_size = (uint32_t)zstd_size;
+                        if (fwrite(&frame_type, 1, 1, out) != 1 ||
+                            write_u32_le(out, out_size) == 0 ||
+                            fwrite(zstd_buf, 1, zstd_size, out) != zstd_size) {
+                            fprintf(stderr, "error: write frame %llu\n", (unsigned long long)frame_count);
+                            eof = 1;
+                            break;
+                        }
+                        
+                        memcpy(prev_frame, output_buf, output_buf_size);
+                        
+                    } else if (opts.v4_mode != 0) {
+                        // v4: optimized compression with separate streams + diff masks
+                        int is_keyframe = (frame_count == 0) || 
+                                          ((frame_count % (uint64_t)opts.keyframe_interval) == 0);
+                        
+                        uint8_t frame_type = is_keyframe ? AVASCII_FRAME_TYPE_I : AVASCII_FRAME_TYPE_P;
+                        
+                        uint8_t *compressed = (uint8_t*)malloc(output_buf_size * 4);
+                        if (compressed == NULL) {
+                            fprintf(stderr, "error: oom v4 compress buffer\n");
+                            eof = 1;
+                            break;
+                        }
+                        
+                        uint32_t actual_size = 0;
+                        int enc_ok;
+                        
+                        if (is_keyframe) {
+                            enc_ok = zig_encode_iframe_v4(output_buf, pixel_count, opts.color_mode, 
+                                                          compressed, &actual_size);
+                        } else {
+                            enc_ok = zig_encode_pframe_v4(prev_frame, output_buf, pixel_count, 
+                                                          opts.color_mode, compressed, &actual_size);
+                        }
+                        
+                        if (enc_ok == 0 || actual_size == 0) {
+                            fprintf(stderr, "error: v4 encode frame %llu\n", (unsigned long long)frame_count);
+                            free(compressed);
+                            eof = 1;
+                            break;
+                        }
+                        
+                        rle_frame.data = compressed;
+                        rle_frame.size = actual_size;
+                        
+                        // write frame: [type(1)][size(4)][data...]
+                        if (fwrite(&frame_type, 1, 1, out) != 1 ||
+                            write_u32_le(out, rle_frame.size) == 0 ||
+                            fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
+                            fprintf(stderr, "error: write frame %llu\n", (unsigned long long)frame_count);
+                            rle_free_frame(&rle_frame);
+                            eof = 1;
+                            break;
+                        }
+                        
+                        memcpy(prev_frame, output_buf, output_buf_size);
+                        
+                    } else if (opts.delta_mode != 0) {
+                        // v3: delta compression with I-frames and P-frames
+                        int is_keyframe = (frame_count == 0) || 
+                                          ((frame_count % (uint64_t)opts.keyframe_interval) == 0);
+                        
+                        uint8_t frame_type = is_keyframe ? AVASCII_FRAME_TYPE_I : AVASCII_FRAME_TYPE_P;
+                        
+                        if (is_keyframe) {
+                            uint8_t *compressed = (uint8_t*)malloc(output_buf_size * 2);
+                            if (compressed == NULL) {
+                                fprintf(stderr, "error: oom compress buffer\n");
+                                eof = 1;
+                                break;
+                            }
+                            
+                            uint32_t actual_size = 0;
+                            int enc_ok;
+                            if (opts.color_mode != 0) {
+                                enc_ok = zig_rle_encode_color(output_buf, pixel_count, compressed, &actual_size);
+                            } else {
+                                enc_ok = zig_rle_encode(output_buf, pixel_count, compressed, &actual_size);
+                            }
+                            
+                            if (enc_ok == 0 || actual_size == 0) {
+                                fprintf(stderr, "error: compress I-frame %llu\n", (unsigned long long)frame_count);
+                                free(compressed);
+                                eof = 1;
+                                break;
+                            }
+                            
+                            rle_frame.data = compressed;
+                            rle_frame.size = actual_size;
+                        } else {
+                            uint32_t delta_size = 0;
+                            int enc_ok = zig_delta_encode(prev_frame, output_buf, pixel_count, 
+                                                          bytes_per_pixel, delta_buf, &delta_size);
+                            
+                            if (enc_ok == 0 || delta_size == 0) {
+                                fprintf(stderr, "error: delta encode frame %llu\n", (unsigned long long)frame_count);
+                                eof = 1;
+                                break;
+                            }
+                            
+                            uint8_t *delta_copy = (uint8_t*)malloc(delta_size);
+                            if (delta_copy == NULL) {
+                                fprintf(stderr, "error: oom delta copy\n");
+                                eof = 1;
+                                break;
+                            }
+                            memcpy(delta_copy, delta_buf, delta_size);
+                            
+                            rle_frame.data = delta_copy;
+                            rle_frame.size = delta_size;
+                        }
+                        
+                        if (fwrite(&frame_type, 1, 1, out) != 1 ||
+                            write_u32_le(out, rle_frame.size) == 0 ||
+                            fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
+                            fprintf(stderr, "error: write frame %llu\n", (unsigned long long)frame_count);
+                            rle_free_frame(&rle_frame);
+                            eof = 1;
+                            break;
+                        }
+                        
+                        memcpy(prev_frame, output_buf, output_buf_size);
+                        
+                    } else {
+                        // v1/v2: simple RLE per frame
+                        if (opts.color_mode != 0) {
+                            uint8_t *compressed = (uint8_t*)malloc(pixel_count * 8);
+                            if (compressed == NULL) {
+                                fprintf(stderr, "error: oom color compress buffer\n");
+                                eof = 1;
+                                break;
+                            }
+                            
+                            uint32_t actual_size = 0;
+                            int enc_ok = zig_rle_encode_color(output_buf, pixel_count, compressed, &actual_size);
+                            if (enc_ok == 0 || actual_size == 0) {
+                                fprintf(stderr, "error: color compress frame %llu\n", (unsigned long long)frame_count);
+                                free(compressed);
+                                eof = 1;
+                                break;
+                            }
+                            
+                            rle_frame.data = compressed;
+                            rle_frame.size = actual_size;
+                        } else {
+                            if (rle_encode_frame(output_buf, pixel_count, &rle_frame) == 0) {
+                                fprintf(stderr, "error: compress frame %llu\n", (unsigned long long)frame_count);
+                                eof = 1;
+                                break;
+                            }
+                        }
+                        
+                        if (write_u32_le(out, rle_frame.size) == 0 ||
+                            fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
+                            fprintf(stderr, "error: write compressed frame %llu\n", (unsigned long long)frame_count);
+                            rle_free_frame(&rle_frame);
+                            eof = 1;
+                            break;
+                        }
                     }
                     
                     rle_free_frame(&rle_frame);
@@ -645,7 +963,7 @@ int main(int argc, char **argv) {
                     if (in_nb <= 0) { av_frame_free(&af); continue; }
 
                     int out_nb = av_rescale_rnd(swr_get_delay(swr, actx->sample_rate) + in_nb,
-                                                44100, actx->sample_rate, AV_ROUND_UP);
+                                                44100, actx->sample_rate, AV_ROUND_NEAR_INF);
                     uint8_t *out_data = NULL;
                     int out_linesize = 0;
                     if (av_samples_alloc(&out_data, &out_linesize, 1, out_nb, AV_SAMPLE_FMT_S16, 0) < 0) {
@@ -681,19 +999,171 @@ int main(int argc, char **argv) {
         int ret = avcodec_receive_frame(vctx, vf);
         if (ret == AVERROR_EOF || ret == AVERROR(EAGAIN)) break;
         if (ret < 0) break;
+        
+        // frame rate resampling for remaining frames
+        frame_accumulator += 1.0;
+        if (frame_accumulator < frame_skip_ratio) {
+            continue; // skip this frame
+        }
+        frame_accumulator -= frame_skip_ratio;
+        
         int sh = sws_scale(sws, (const uint8_t* const*)vf->data, vf->linesize,
-                           0, vctx->height, gray->data, gray->linesize);
+                           0, vctx->height, scaled->data, scaled->linesize);
         if (sh > 0) {
-            gray_to_ascii(gray->data[0], opts.out_w, final_out_h, gray->linesize[0], final_ramp, ramp_len, ascii_buf);
+            // convert frame to output format
+            if (opts.color_mode != 0) {
+                zig_rgb_to_ascii_color(scaled->data[0], opts.out_w, final_out_h, 
+                                       scaled->linesize[0], (const uint8_t*)final_ramp, 
+                                       ramp_len, output_buf);
+            } else {
+                gray_to_ascii(scaled->data[0], opts.out_w, final_out_h, 
+                             scaled->linesize[0], final_ramp, ramp_len, output_buf);
+            }
             
             struct RLEFrame rle_frame;
-            size_t frame_bytes = (size_t)opts.out_w * (size_t)final_out_h;
-            if (rle_encode_frame(ascii_buf, frame_bytes, &rle_frame) == 0) break;
+            rle_frame.data = NULL;
+            rle_frame.size = 0;
             
-            if (write_u32_le(out, rle_frame.size) == 0 ||
-                fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
-                rle_free_frame(&rle_frame);
-                break;
+            if (opts.v5_mode != 0) {
+                int is_keyframe = (frame_count == 0) || 
+                                  ((frame_count % (uint64_t)opts.keyframe_interval) == 0);
+                uint8_t frame_type = is_keyframe ? AVASCII_FRAME_TYPE_I : AVASCII_FRAME_TYPE_P;
+                
+                uint8_t *v4_data = (uint8_t*)malloc(output_buf_size * 4);
+                if (v4_data == NULL) break;
+                
+                uint32_t v4_size = 0;
+                int enc_ok;
+                if (is_keyframe) {
+                    enc_ok = zig_encode_iframe_v4(output_buf, pixel_count, opts.color_mode, 
+                                                  v4_data, &v4_size);
+                } else {
+                    enc_ok = zig_encode_pframe_v4(prev_frame, output_buf, pixel_count, 
+                                                  opts.color_mode, v4_data, &v4_size);
+                }
+                
+                if (enc_ok == 0 || v4_size == 0) {
+                    free(v4_data);
+                    break;
+                }
+                
+                size_t zstd_size = ZSTD_compressCCtx(zstd_ctx, zstd_buf, zstd_buf_size,
+                                                     v4_data, v4_size, opts.zstd_level);
+                free(v4_data);
+                
+                if (ZSTD_isError(zstd_size)) break;
+                
+                uint32_t out_size = (uint32_t)zstd_size;
+                if (fwrite(&frame_type, 1, 1, out) != 1 ||
+                    write_u32_le(out, out_size) == 0 ||
+                    fwrite(zstd_buf, 1, zstd_size, out) != zstd_size) {
+                    break;
+                }
+                
+                memcpy(prev_frame, output_buf, output_buf_size);
+            } else if (opts.v4_mode != 0) {
+                int is_keyframe = (frame_count == 0) || 
+                                  ((frame_count % (uint64_t)opts.keyframe_interval) == 0);
+                uint8_t frame_type = is_keyframe ? AVASCII_FRAME_TYPE_I : AVASCII_FRAME_TYPE_P;
+                
+                uint8_t *compressed = (uint8_t*)malloc(output_buf_size * 4);
+                if (compressed == NULL) break;
+                
+                uint32_t actual_size = 0;
+                int enc_ok;
+                if (is_keyframe) {
+                    enc_ok = zig_encode_iframe_v4(output_buf, pixel_count, opts.color_mode, 
+                                                  compressed, &actual_size);
+                } else {
+                    enc_ok = zig_encode_pframe_v4(prev_frame, output_buf, pixel_count, 
+                                                  opts.color_mode, compressed, &actual_size);
+                }
+                
+                if (enc_ok == 0 || actual_size == 0) {
+                    free(compressed);
+                    break;
+                }
+                
+                rle_frame.data = compressed;
+                rle_frame.size = actual_size;
+                
+                if (fwrite(&frame_type, 1, 1, out) != 1 ||
+                    write_u32_le(out, rle_frame.size) == 0 ||
+                    fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
+                    rle_free_frame(&rle_frame);
+                    break;
+                }
+                
+                memcpy(prev_frame, output_buf, output_buf_size);
+            } else if (opts.delta_mode != 0) {
+                int is_keyframe = (frame_count == 0) || 
+                                  ((frame_count % (uint64_t)opts.keyframe_interval) == 0);
+                uint8_t frame_type = is_keyframe ? AVASCII_FRAME_TYPE_I : AVASCII_FRAME_TYPE_P;
+                
+                if (is_keyframe) {
+                    uint8_t *compressed = (uint8_t*)malloc(output_buf_size * 2);
+                    if (compressed == NULL) break;
+                    
+                    uint32_t actual_size = 0;
+                    int enc_ok;
+                    if (opts.color_mode != 0) {
+                        enc_ok = zig_rle_encode_color(output_buf, pixel_count, compressed, &actual_size);
+                    } else {
+                        enc_ok = zig_rle_encode(output_buf, pixel_count, compressed, &actual_size);
+                    }
+                    
+                    if (enc_ok == 0 || actual_size == 0) {
+                        free(compressed);
+                        break;
+                    }
+                    
+                    rle_frame.data = compressed;
+                    rle_frame.size = actual_size;
+                } else {
+                    uint32_t delta_size = 0;
+                    int enc_ok = zig_delta_encode(prev_frame, output_buf, pixel_count, 
+                                                  bytes_per_pixel, delta_buf, &delta_size);
+                    if (enc_ok == 0 || delta_size == 0) break;
+                    
+                    uint8_t *delta_copy = (uint8_t*)malloc(delta_size);
+                    if (delta_copy == NULL) break;
+                    memcpy(delta_copy, delta_buf, delta_size);
+                    
+                    rle_frame.data = delta_copy;
+                    rle_frame.size = delta_size;
+                }
+                
+                if (fwrite(&frame_type, 1, 1, out) != 1 ||
+                    write_u32_le(out, rle_frame.size) == 0 ||
+                    fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
+                    rle_free_frame(&rle_frame);
+                    break;
+                }
+                
+                memcpy(prev_frame, output_buf, output_buf_size);
+            } else {
+                if (opts.color_mode != 0) {
+                    uint8_t *compressed = (uint8_t*)malloc(pixel_count * 8);
+                    if (compressed == NULL) break;
+                    
+                    uint32_t actual_size = 0;
+                    int enc_ok = zig_rle_encode_color(output_buf, pixel_count, compressed, &actual_size);
+                    if (enc_ok == 0 || actual_size == 0) {
+                        free(compressed);
+                        break;
+                    }
+                    
+                    rle_frame.data = compressed;
+                    rle_frame.size = actual_size;
+                } else {
+                    if (rle_encode_frame(output_buf, pixel_count, &rle_frame) == 0) break;
+                }
+                
+                if (write_u32_le(out, rle_frame.size) == 0 ||
+                    fwrite(rle_frame.data, 1, rle_frame.size, out) != rle_frame.size) {
+                    rle_free_frame(&rle_frame);
+                    break;
+                }
             }
             
             rle_free_frame(&rle_frame);
@@ -713,7 +1183,7 @@ int main(int argc, char **argv) {
             int in_nb = af->nb_samples;
             if (in_nb > 0) {
                 int out_nb = av_rescale_rnd(swr_get_delay(swr, actx->sample_rate) + in_nb,
-                                            44100, actx->sample_rate, AV_ROUND_UP);
+                                            44100, actx->sample_rate, AV_ROUND_NEAR_INF);
                 uint8_t *out_data = NULL;
                 int out_linesize = 0;
                 if (av_samples_alloc(&out_data, &out_linesize, 1, out_nb, AV_SAMPLE_FMT_S16, 0) >= 0) {
@@ -756,12 +1226,39 @@ int main(int argc, char **argv) {
         struct AvasciiHeader H;
         memset(&H, 0, sizeof(H));
         memcpy(H.magic, "AVASCII", 7);
-        H.version = 1;
+        
+        // set version and flags
+        if (opts.v5_mode != 0) {
+            H.version = AVASCII_VERSION_COMPRESSED;
+            H.flags[0] = opts.color_mode != 0 ? AVASCII_COLOR_MODE_TRUECOLOR : AVASCII_COLOR_MODE_GRAYSCALE;
+            H.flags[1] = (uint8_t)clamp_int(opts.keyframe_interval, 1, 255);
+            H.flags[2] = (uint8_t)clamp_int(opts.zstd_level, 1, 22);
+        } else if (opts.v4_mode != 0) {
+            H.version = AVASCII_VERSION_OPTIMIZED;
+            H.flags[0] = opts.color_mode != 0 ? AVASCII_COLOR_MODE_TRUECOLOR : AVASCII_COLOR_MODE_GRAYSCALE;
+            H.flags[1] = (uint8_t)clamp_int(opts.keyframe_interval, 1, 255);
+        } else if (opts.delta_mode != 0) {
+            H.version = AVASCII_VERSION_DELTA;
+            H.flags[0] = opts.color_mode != 0 ? AVASCII_COLOR_MODE_TRUECOLOR : AVASCII_COLOR_MODE_GRAYSCALE;
+            H.flags[1] = (uint8_t)clamp_int(opts.keyframe_interval, 1, 255);
+        } else if (opts.color_mode != 0) {
+            H.version = AVASCII_VERSION_COLOR;
+            H.flags[0] = AVASCII_COLOR_MODE_TRUECOLOR;
+        } else {
+            H.version = AVASCII_VERSION_GRAYSCALE;
+        }
+        
         H.width = (uint16_t)clamp_int(opts.out_w, 1, 65535);
         H.height = (uint16_t)clamp_int(final_out_h, 1, 65535);
         H.fps_num = (uint16_t)clamp_int(fps_num, 1, 1000);
         H.fps_den = (uint16_t)clamp_int(fps_den, 1, 1000);
-        H.frame_count = (uint32_t)((frame_count > UINT32_MAX) ? UINT32_MAX : frame_count);
+        if (frame_count > UINT32_MAX) {
+            fprintf(stderr, "warning: video too long (%llu frames), capping at %u frames\n", 
+                    (unsigned long long)frame_count, UINT32_MAX);
+            H.frame_count = UINT32_MAX;
+        } else {
+            H.frame_count = (uint32_t)frame_count;
+        }
 
         if (audio.len > 0) {
             H.sample_rate = 44100u;
@@ -784,9 +1281,13 @@ int main(int argc, char **argv) {
     }
 
     fclose(out);
-    free(ascii_buf);
+    free(output_buf);
+    if (prev_frame != NULL) free(prev_frame);
+    if (delta_buf != NULL) free(delta_buf);
+    if (zstd_ctx != NULL) ZSTD_freeCCtx(zstd_ctx);
+    if (zstd_buf != NULL) free(zstd_buf);
     abuf_free(&audio);
-    av_frame_free(&gray);
+    av_frame_free(&scaled);
     av_frame_free(&vf);
     sws_freeContext(sws);
     if (swr != NULL) swr_free(&swr);
@@ -794,9 +1295,27 @@ int main(int argc, char **argv) {
     avcodec_free_context(&vctx);
     avformat_close_input(&fmt);
 
-    fprintf(stderr, "ok: wrote avascii with %llu frames%s\n",
+    const char *mode_str = "";
+    if (opts.v5_mode != 0 && opts.color_mode != 0) {
+        mode_str = " (v5 zstd + true color)";
+    } else if (opts.v5_mode != 0) {
+        mode_str = " (v5 zstd)";
+    } else if (opts.v4_mode != 0 && opts.color_mode != 0) {
+        mode_str = " (v4 optimized + true color)";
+    } else if (opts.v4_mode != 0) {
+        mode_str = " (v4 optimized)";
+    } else if (opts.delta_mode != 0 && opts.color_mode != 0) {
+        mode_str = " (v3 delta + true color)";
+    } else if (opts.delta_mode != 0) {
+        mode_str = " (v3 delta)";
+    } else if (opts.color_mode != 0) {
+        mode_str = " (true color)";
+    }
+    
+    fprintf(stderr, "ok: wrote avascii with %llu frames%s%s\n",
             (unsigned long long)frame_count,
-            (have_audio != 0 && (audio.len > 0)) ? " + audio" : "");
+            (have_audio != 0 && (audio.len > 0)) ? " + audio" : "",
+            mode_str);
     return 0;
 }
 

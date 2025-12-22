@@ -9,6 +9,7 @@
 
 #include "avascii.h"
 #include "zig_rle.h"
+#include <zstd.h>
 
 #if defined(__APPLE__) || defined(__linux__)
 #define AVASCII_POSIX 1
@@ -133,6 +134,13 @@ static int rle_decode_frame(const uint8_t *compressed, uint32_t comp_size,
     return zig_rle_decode(compressed, comp_size, output, output_size);
 }
 
+// decompress rle frame with color data using zig implementation
+// format: [count][char][r][g][b]... where count is uint8_t (1-255)
+static int rle_decode_frame_color(const uint8_t *compressed, uint32_t comp_size,
+                                  uint8_t *output, size_t pixel_count) {
+    return zig_rle_decode_color(compressed, comp_size, output, pixel_count);
+}
+
 static uint64_t now_ns(void) {
     struct timespec ts;
     int ok = clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -181,35 +189,11 @@ static void term_end(void) {
     if (already_called) return; // prevent double restoration
     already_called = 1;
     
-    // before exiting alternate screen, replay all frames to main buffer
-    if (g_frame_storage.frame_count > 0) {
-        // exit alternate screen first to get to main buffer
-        fwrite("\x1b[?1049l", 1, 7, stdout);
-        
-        // replay all frames with a small delay between them for readability
-        uint32_t i;
-        for (i = 0; i < g_frame_storage.frame_count; i++) {
-            if (g_frame_storage.frames[i] != NULL) {
-                fwrite(g_frame_storage.frames[i], 1, g_frame_storage.frame_size - 1, stdout);
-                fflush(stdout);
-                
-                // small delay between frames to make scrolling more readable
-                struct timespec delay = {0, 5000000}; // 5ms
-                nanosleep(&delay, NULL);
-            }
-        }
-        
-        // clean up frame storage
-        framestorage_free(&g_frame_storage);
-        
-        // restore cursor and line wrapping
-        fwrite("\x1b[1 q", 1, 4, stdout);
-        fwrite("\x1b[?7h\x1b[?25h", 1, 11, stdout);
-    } else {
-        // no frames stored, normal exit
-        fwrite("\x1b[1 q", 1, 4, stdout);
-        fwrite("\x1b[?7h\x1b[?25h\x1b[?1049l", 1, 17, stdout);
-    }
+    framestorage_free(&g_frame_storage);
+    
+    // restore terminal state
+    fwrite("\x1b[1 q", 1, 4, stdout);
+    fwrite("\x1b[?7h\x1b[?25h\x1b[?1049l", 1, 17, stdout);
     
     fflush(stdout);
 }
@@ -223,7 +207,6 @@ static int write_wav_header(FILE *p, uint32_t sample_rate, uint16_t channels,
                             uint16_t bits_per_sample, uint32_t total_samples) {
     if (p == NULL) return 0;
 
-    // simple pcm wav, riff chunk sizes must be accurate
     uint32_t byte_rate = sample_rate * channels * (uint32_t)(bits_per_sample / 8u);
     uint16_t block_align = (uint16_t)(channels * (bits_per_sample / 8u));
     uint32_t data_bytes = total_samples * channels * (uint32_t)(bits_per_sample / 8u);
@@ -312,7 +295,7 @@ static int read_header(FILE *f, struct AvasciiHeader *h) {
     if (read_u64_le(f, &h->video_offset) == 0) return 0;
     if (read_u64_le(f, &h->audio_offset) == 0) return 0;
 
-    if (read_exact(f, h->reserved, sizeof(h->reserved)) == 0) return 0;
+    if (read_exact(f, h->flags, sizeof(h->flags)) == 0) return 0;
 
     return 1;
 }
@@ -321,7 +304,11 @@ static int header_valid(const struct AvasciiHeader *h) {
     if (h == NULL) return 0;
 
     if (memcmp(h->magic, "AVASCII", 7) != 0) return 0;
-    if (h->version != 1) return 0;
+    if (h->version != AVASCII_VERSION_GRAYSCALE && 
+        h->version != AVASCII_VERSION_COLOR &&
+        h->version != AVASCII_VERSION_DELTA &&
+        h->version != AVASCII_VERSION_OPTIMIZED &&
+        h->version != AVASCII_VERSION_COMPRESSED) return 0;
     if (h->width == 0 || h->height == 0) return 0;
     if (h->fps_num == 0 || h->fps_den == 0) return 0;
     if (h->frame_count == 0) return 0;
@@ -337,11 +324,73 @@ static int header_valid(const struct AvasciiHeader *h) {
 
     if (h->video_offset < sizeof(struct AvasciiHeader)) return 0;
 
-    size_t k;
-    for (k = 0; k < sizeof(h->reserved); k++) {
-        if (h->reserved[k] != 0) return 0;
+    // validate flags field
+    if (h->version == AVASCII_VERSION_GRAYSCALE) {
+        // v1: all flags must be zero
+        size_t k;
+        for (k = 0; k < sizeof(h->flags); k++) {
+            if (h->flags[k] != 0) return 0;
+        }
+    } else if (h->version == AVASCII_VERSION_COLOR) {
+        // v2: first byte is color mode, rest must be zero
+        uint8_t color_mode = h->flags[0];
+        if (color_mode != AVASCII_COLOR_MODE_GRAYSCALE && color_mode != AVASCII_COLOR_MODE_TRUECOLOR) {
+            return 0;
+        }
+        size_t k;
+        for (k = 1; k < sizeof(h->flags); k++) {
+            if (h->flags[k] != 0) return 0;
+        }
+    } else if (h->version == AVASCII_VERSION_DELTA || h->version == AVASCII_VERSION_OPTIMIZED) {
+        // v3/v4: flags[0] = color mode, flags[1] = keyframe interval, rest must be zero
+        uint8_t color_mode = h->flags[0];
+        if (color_mode != AVASCII_COLOR_MODE_GRAYSCALE && color_mode != AVASCII_COLOR_MODE_TRUECOLOR) {
+            return 0;
+        }
+        size_t k;
+        for (k = 2; k < sizeof(h->flags); k++) {
+            if (h->flags[k] != 0) return 0;
+        }
+    } else if (h->version == AVASCII_VERSION_COMPRESSED) {
+        // v5: flags[0] = color mode, flags[1] = keyframe interval, flags[2] = zstd level
+        uint8_t color_mode = h->flags[0];
+        if (color_mode != AVASCII_COLOR_MODE_GRAYSCALE && color_mode != AVASCII_COLOR_MODE_TRUECOLOR) {
+            return 0;
+        }
+        size_t k;
+        for (k = 3; k < sizeof(h->flags); k++) {
+            if (h->flags[k] != 0) return 0;
+        }
     }
+
     return 1;
+}
+
+static int is_truecolor_mode(const struct AvasciiHeader *h) {
+    if (h == NULL) return 0;
+    if ((h->version == AVASCII_VERSION_COLOR || 
+         h->version == AVASCII_VERSION_DELTA ||
+         h->version == AVASCII_VERSION_OPTIMIZED ||
+         h->version == AVASCII_VERSION_COMPRESSED) && 
+        h->flags[0] == AVASCII_COLOR_MODE_TRUECOLOR) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_delta_mode(const struct AvasciiHeader *h) {
+    if (h == NULL) return 0;
+    return h->version == AVASCII_VERSION_DELTA;
+}
+
+static int is_v4_mode(const struct AvasciiHeader *h) {
+    if (h == NULL) return 0;
+    return h->version == AVASCII_VERSION_OPTIMIZED;
+}
+
+static int is_v5_mode(const struct AvasciiHeader *h) {
+    if (h == NULL) return 0;
+    return h->version == AVASCII_VERSION_COMPRESSED;
 }
 
 int main(int argc, char **argv) {
@@ -381,20 +430,67 @@ int main(int argc, char **argv) {
     }
 
     uint64_t frame_size = (uint64_t)h.width * (uint64_t)h.height;
+    int color_mode = is_truecolor_mode(&h);
+    int delta_mode = is_delta_mode(&h);
+    int v4_mode = is_v4_mode(&h);
+    int v5_mode = is_v5_mode(&h);
+    int bytes_per_pixel = color_mode != 0 ? 4 : 1;
 
-    // allocate render buffer with '\n' after each row for one fwrite per frame
+    // allocate render buffer
+    // grayscale: width+1 per row (char + newline)
+    // color: worst case ~20 bytes per pixel for escape sequence + char + newline per row
     size_t out_row = (size_t)h.width + 1u;
-    size_t out_frame_bytes = out_row * (size_t)h.height;
+    size_t out_frame_bytes;
+    if (color_mode != 0) {
+        // color mode: "\x1b[38;2;RRR;GGG;BBBm" (max 19 chars) + char per pixel + newline + reset
+        out_frame_bytes = (size_t)h.width * 20u * (size_t)h.height + (size_t)h.height * 10u;
+    } else {
+        out_frame_bytes = out_row * (size_t)h.height;
+    }
     uint8_t *render = (uint8_t*)malloc(out_frame_bytes);
     if (render == NULL) {
         fprintf(stderr, "error: oom render buffer\n");
         fclose(fp);
         return 1;
     }
+    
+    // for delta/v4/v5 mode, we need a persistent frame buffer to accumulate changes
+    uint8_t *prev_framebuf = NULL;
+    if (delta_mode != 0 || v4_mode != 0 || v5_mode != 0) {
+        size_t prev_size = (size_t)frame_size * (size_t)bytes_per_pixel;
+        prev_framebuf = (uint8_t*)calloc(1, prev_size);
+        if (prev_framebuf == NULL) {
+            fprintf(stderr, "error: oom delta frame buffer\n");
+            free(render);
+            fclose(fp);
+            return 1;
+        }
+    }
+    
+    // zstd decompression context for v5
+    ZSTD_DCtx *zstd_ctx = NULL;
+    uint8_t *zstd_buf = NULL;
+    size_t zstd_buf_size = 0;
+    if (v5_mode != 0) {
+        zstd_ctx = ZSTD_createDCtx();
+        zstd_buf_size = (size_t)frame_size * (size_t)bytes_per_pixel * 4 + (size_t)frame_size * 4;
+        zstd_buf = (uint8_t*)malloc(zstd_buf_size);
+        if (zstd_ctx == NULL || zstd_buf == NULL) {
+            fprintf(stderr, "error: oom zstd buffers\n");
+            if (zstd_ctx != NULL) ZSTD_freeDCtx(zstd_ctx);
+            if (zstd_buf != NULL) free(zstd_buf);
+            if (prev_framebuf != NULL) free(prev_framebuf);
+            free(render);
+            fclose(fp);
+            return 1;
+        }
+    }
 
-    // initialize frame storage for scrollback replay
-    if (framestorage_init(&g_frame_storage, out_frame_bytes, h.frame_count) == 0) {
-        fprintf(stderr, "warning: cannot allocate frame storage, scrollback replay disabled\n");
+    // initialize frame storage for scrollback replay (only for grayscale - color frames too large)
+    if (color_mode == 0) {
+        if (framestorage_init(&g_frame_storage, out_frame_bytes, h.frame_count) == 0) {
+            fprintf(stderr, "warning: cannot allocate frame storage, scrollback replay disabled\n");
+        }
     }
 
     struct sigaction sa;
@@ -448,6 +544,13 @@ int main(int argc, char **argv) {
         
         if (fseeko(fp, (off_t)h.audio_offset, SEEK_SET) == 0) {
             preloaded_audio_size = (size_t)h.audio_samples * 2u;
+            
+            // warn for large audio buffers (>100MB)
+            if (preloaded_audio_size > 100 * 1024 * 1024) {
+                fprintf(stderr, "warning: loading large audio buffer (%.1f MB) into memory\n", 
+                        preloaded_audio_size / (1024.0 * 1024.0));
+            }
+            
             preloaded_audio = (uint8_t*)malloc(preloaded_audio_size);
             if (preloaded_audio != NULL) {
                 if (read_exact(fp, preloaded_audio, preloaded_audio_size) == 0) {
@@ -455,6 +558,10 @@ int main(int argc, char **argv) {
                     preloaded_audio = NULL;
                     preloaded_audio_size = 0;
                 }
+            } else {
+                fprintf(stderr, "warning: failed to allocate %.1f MB for audio buffer\n", 
+                        preloaded_audio_size / (1024.0 * 1024.0));
+                preloaded_audio_size = 0;
             }
         }
         
@@ -472,7 +579,9 @@ int main(int argc, char **argv) {
     uint64_t period_ns = (uint64_t)h.fps_den * 1000000000ull / (uint64_t)h.fps_num;
     uint64_t t0 = now_ns();
 
-    uint8_t *framebuf = (uint8_t*)malloc((size_t)frame_size);
+    // frame buffer: 1 byte per pixel for grayscale, 4 bytes per pixel for color
+    size_t framebuf_size = (color_mode != 0) ? (size_t)frame_size * 4u : (size_t)frame_size;
+    uint8_t *framebuf = (uint8_t*)malloc(framebuf_size);
     if (framebuf == NULL) {
         fprintf(stderr, "error: oom frame buffer\n");
         term_end();
@@ -513,6 +622,16 @@ int main(int argc, char **argv) {
     for (i = 0; i < h.frame_count; i++) {
         if (g_interrupted != 0) break;
 
+        uint8_t frame_type = AVASCII_FRAME_TYPE_I;
+        
+        // v3/v4/v5: read frame type before size
+        if (delta_mode != 0 || v4_mode != 0 || v5_mode != 0) {
+            if (read_exact(fp, &frame_type, 1) == 0) {
+                fprintf(stderr, "error: cannot read frame type at frame %u\n", (unsigned)i);
+                break;
+            }
+        }
+
         uint32_t comp_size;
         if (read_u32_le(fp, &comp_size) == 0) {
             fprintf(stderr, "error: cannot read frame size at frame %u\n", (unsigned)i);
@@ -520,9 +639,13 @@ int main(int argc, char **argv) {
         }
         
         // sanity check compressed size - allow reasonable compression ratios
-        if (comp_size == 0 || comp_size > frame_size * 3) {
+        size_t max_comp_size = (color_mode != 0) ? frame_size * 12 : frame_size * 3;
+        if (delta_mode != 0 || v4_mode != 0 || v5_mode != 0) {
+            max_comp_size = frame_size * (size_t)bytes_per_pixel * 4 + frame_size * 4;
+        }
+        if (comp_size == 0 || comp_size > max_comp_size) {
             fprintf(stderr, "error: invalid frame size %u at frame %u (expected 1-%zu), stopping\n", 
-                    comp_size, (unsigned)i, frame_size * 3);
+                    comp_size, (unsigned)i, max_comp_size);
             break;
         }
         
@@ -538,30 +661,139 @@ int main(int argc, char **argv) {
             break;
         }
         
-        if (rle_decode_frame(comp_data, comp_size, framebuf, (size_t)frame_size) == 0) {
-            fprintf(stderr, "error: decompression failed at frame %u, stopping playback\n", (unsigned)i);
+        int decode_ok = 0;
+        
+        if (v5_mode != 0) {
+            // v5: decompress zstd first, then decode as v4
+            size_t decompressed_size = ZSTD_decompressDCtx(zstd_ctx, zstd_buf, zstd_buf_size,
+                                                           comp_data, comp_size);
+            if (ZSTD_isError(decompressed_size)) {
+                fprintf(stderr, "error: zstd decompress failed at frame %u: %s\n", 
+                        (unsigned)i, ZSTD_getErrorName(decompressed_size));
+                free(comp_data);
+                break;
+            }
+            
+            if (frame_type == AVASCII_FRAME_TYPE_I) {
+                decode_ok = zig_decode_iframe_v4(zstd_buf, (uint32_t)decompressed_size, prev_framebuf, 
+                                                 (size_t)frame_size, color_mode);
+            } else {
+                decode_ok = zig_decode_pframe_v4(zstd_buf, (uint32_t)decompressed_size, prev_framebuf, 
+                                                 (size_t)frame_size, color_mode);
+            }
+            
+            if (decode_ok != 0) {
+                memcpy(framebuf, prev_framebuf, (size_t)frame_size * (size_t)bytes_per_pixel);
+            }
+        } else if (v4_mode != 0) {
+            if (frame_type == AVASCII_FRAME_TYPE_I) {
+                decode_ok = zig_decode_iframe_v4(comp_data, comp_size, prev_framebuf, 
+                                                 (size_t)frame_size, color_mode);
+            } else {
+                decode_ok = zig_decode_pframe_v4(comp_data, comp_size, prev_framebuf, 
+                                                 (size_t)frame_size, color_mode);
+            }
+            
+            if (decode_ok != 0) {
+                memcpy(framebuf, prev_framebuf, (size_t)frame_size * (size_t)bytes_per_pixel);
+            }
+        } else if (delta_mode != 0) {
+            if (frame_type == AVASCII_FRAME_TYPE_I) {
+                if (color_mode != 0) {
+                    decode_ok = rle_decode_frame_color(comp_data, comp_size, prev_framebuf, (size_t)frame_size);
+                } else {
+                    decode_ok = rle_decode_frame(comp_data, comp_size, prev_framebuf, (size_t)frame_size);
+                }
+            } else {
+                decode_ok = zig_delta_decode(comp_data, comp_size, prev_framebuf, 
+                                             (size_t)frame_size, bytes_per_pixel);
+            }
+            
+            if (decode_ok != 0) {
+                memcpy(framebuf, prev_framebuf, (size_t)frame_size * (size_t)bytes_per_pixel);
+            }
+        } else {
+            // v1/v2: simple RLE per frame
+            if (color_mode != 0) {
+                decode_ok = rle_decode_frame_color(comp_data, comp_size, framebuf, (size_t)frame_size);
+            } else {
+                decode_ok = rle_decode_frame(comp_data, comp_size, framebuf, (size_t)frame_size);
+            }
+        }
+        
+        if (decode_ok == 0) {
+            fprintf(stderr, "error: decompression failed at frame %u (type=%u), stopping playback\n", 
+                    (unsigned)i, (unsigned)frame_type);
             free(comp_data);
             break;
         }
         
         free(comp_data);
 
-        uint16_t y;
-        for (y = 0; y < h.height; y++) {
-            size_t src_off = (size_t)y * (size_t)h.width;
-            size_t dst_off = (size_t)y * out_row;
-            memcpy(render + dst_off, framebuf + src_off, (size_t)h.width);
-            render[dst_off + (size_t)h.width] = '\n';
+        size_t render_len = 0;
+        
+        if (color_mode != 0) {
+            // render with true color escape sequences
+            uint8_t last_r = 0, last_g = 0, last_b = 0;
+            int color_set = 0;
+            
+            uint16_t y;
+            for (y = 0; y < h.height; y++) {
+                uint16_t x;
+                for (x = 0; x < h.width; x++) {
+                    size_t src_off = ((size_t)y * (size_t)h.width + (size_t)x) * 4;
+                    uint8_t ch = framebuf[src_off];
+                    uint8_t r = framebuf[src_off + 1];
+                    uint8_t g = framebuf[src_off + 2];
+                    uint8_t b = framebuf[src_off + 3];
+                    
+                    // only emit color change if color differs from last
+                    if (color_set == 0 || r != last_r || g != last_g || b != last_b) {
+                        int n = snprintf((char*)render + render_len, out_frame_bytes - render_len,
+                                        "\x1b[38;2;%u;%u;%um", r, g, b);
+                        if (n > 0) render_len += (size_t)n;
+                        last_r = r;
+                        last_g = g;
+                        last_b = b;
+                        color_set = 1;
+                    }
+                    
+                    if (render_len < out_frame_bytes) {
+                        render[render_len++] = ch;
+                    }
+                }
+                // add newline after each row except the last one (to prevent scroll jitter)
+                if (y < h.height - 1 && render_len < out_frame_bytes) {
+                    render[render_len++] = '\n';
+                }
+            }
+            // reset color and clear to end of screen (prevents artifacts)
+            if (render_len + 8 <= out_frame_bytes) {
+                memcpy(render + render_len, "\x1b[0m\x1b[J", 7);
+                render_len += 7;
+            }
+        } else {
+            // grayscale rendering
+            uint16_t y;
+            for (y = 0; y < h.height; y++) {
+                size_t src_off = (size_t)y * (size_t)h.width;
+                size_t dst_off = (size_t)y * out_row;
+                memcpy(render + dst_off, framebuf + src_off, (size_t)h.width);
+                render[dst_off + (size_t)h.width] = '\n';
+            }
+            render_len = out_row * (size_t)h.height - 1; // exclude final newline
         }
 
         // ensure cursor stays hidden and position at home
         fwrite("\x1b[?25l\x1b[H", 1, 9, stdout);
-        fwrite(render, 1, out_frame_bytes - 1, stdout); // exclude final newline
+        fwrite(render, 1, render_len, stdout);
         fflush(stdout);
         
-        // store frame for scrollback replay
-        if (framestorage_add(&g_frame_storage, render) == 0) {
-            fprintf(stderr, "warning: failed to store frame %u for replay\n", (unsigned)i);
+        // store frame for scrollback replay (grayscale only)
+        if (color_mode == 0) {
+            if (framestorage_add(&g_frame_storage, render) == 0) {
+                fprintf(stderr, "warning: failed to store frame %u for replay\n", (unsigned)i);
+            }
         }
         
         // add a small delay to let terminal process the frame
@@ -571,7 +803,8 @@ int main(int argc, char **argv) {
         if (do_audio != 0 && compressed_format == 0) {
             // complex audio sync only for uncompressed format
             // compute how many samples should have been played up to this frame (bresenham-style)
-            acc += num;
+            // adjust for speed multiplier to keep audio in sync
+            acc += num * (uint64_t)speed_multiplier;
             uint64_t should_total = acc / den;
             if (should_total > audio_cursor) {
                 uint64_t delta = should_total - audio_cursor;
@@ -598,7 +831,8 @@ int main(int argc, char **argv) {
             }
         } else if (do_audio != 0 && compressed_format != 0 && preloaded_audio != NULL) {
             // simple audio streaming for compressed format using pre-loaded data
-            acc += num;
+            // adjust for speed multiplier to keep audio in sync
+            acc += num * (uint64_t)speed_multiplier;
             uint64_t should_total = acc / den;
             
             if (should_total > audio_cursor && audio_cursor < audio_total) {
@@ -635,6 +869,17 @@ int main(int argc, char **argv) {
 
     if (preloaded_audio != NULL) {
         free(preloaded_audio);
+    }
+
+    if (prev_framebuf != NULL) {
+        free(prev_framebuf);
+    }
+    
+    if (zstd_ctx != NULL) {
+        ZSTD_freeDCtx(zstd_ctx);
+    }
+    if (zstd_buf != NULL) {
+        free(zstd_buf);
     }
 
     free(framebuf);

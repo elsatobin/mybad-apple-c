@@ -35,6 +35,7 @@
                 pkgs.zig
                 pkgs.zls
                 pkgs.lldb
+                pkgs.zstd
               ]
               ++ (if isDarwin then [ pkgs.lldb ] else [ pkgs.gdb ])
               ++ (if isLinux then [ pkgs.valgrind ] else [ ]);

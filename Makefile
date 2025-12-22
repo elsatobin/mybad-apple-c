@@ -7,6 +7,10 @@ FFMPEG_LIBS = libavformat libavcodec libavutil libswscale libswresample
 PKG_CFLAGS = $(shell pkg-config --cflags $(FFMPEG_LIBS))
 PKG_LIBS = $(shell pkg-config --libs $(FFMPEG_LIBS))
 
+# zstd for v5 compression
+ZSTD_CFLAGS = $(shell pkg-config --cflags libzstd 2>/dev/null)
+ZSTD_LIBS = $(shell pkg-config --libs libzstd 2>/dev/null || echo "-lzstd")
+
 # zig setup
 ZIG ?= zig
 ZIG_OBJ = rle_zig.o
@@ -31,16 +35,16 @@ $(ZIG_OBJ): src/rle_zig.zig include/zig_rle.h
 
 # build converter
 $(CONVERTER): $(CONVERTER_SRC) $(ZIG_OBJ)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(PKG_CFLAGS) -o $@ $< $(LDFLAGS) $(PKG_LIBS) $(ZIG_OBJ)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(PKG_CFLAGS) $(ZSTD_CFLAGS) -o $@ $< $(LDFLAGS) $(PKG_LIBS) $(ZSTD_LIBS) $(ZIG_OBJ)
 
 # build player
 $(PLAYER): $(PLAYER_SRC) $(ZIG_OBJ)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LDFLAGS) $(ZIG_OBJ)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(ZSTD_CFLAGS) -o $@ $< $(LDFLAGS) $(ZSTD_LIBS) $(ZIG_OBJ)
 
 # convert example video to avascii with optimal high-quality settings
 bad_apple: $(CONVERTER)
 	@echo "converting bad apple with 'hq' preset (width 180)..."
-	./$(CONVERTER) -i examples/bad_apple@2160p60fps.ia.mp4 -o bad_apple_hq.avascii -w 180 -p hq -f 30
+	./$(CONVERTER) -i examples/bad_apple@2160p60fps.ia.mp4 -o bad_apple_hq.avascii -w 180 -p hq
 
 # additional quality variants  
 bad_apple_ultra: $(CONVERTER)
@@ -86,6 +90,7 @@ uninstall:
 check-deps:
 	@echo "checking for required dependencies..."
 	@pkg-config --exists $(FFMPEG_LIBS) && echo "[ok] ffmpeg libraries found" || (echo "[error] ffmpeg libraries missing" && false)
+	@pkg-config --exists libzstd && echo "[ok] zstd library found" || (echo "[error] zstd library missing" && false)
 	@command -v $(ZIG) >/dev/null 2>&1 && echo "[ok] zig compiler found" || (echo "[error] zig compiler missing" && false)
 
 # help target
